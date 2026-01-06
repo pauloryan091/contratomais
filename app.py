@@ -22,23 +22,49 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__, static_folder=None)
 
-# Ajuste origins em produção (domínio real). Em localhost fica ok assim.
+# =========================
+# ✅ CONFIG PRODUÇÃO
+# =========================
+
+# ✅ Use uma SECRET_KEY fixa via variável de ambiente no Render
+# Render > Environment Variables:
+# SECRET_KEY=um_valor_grande_e_fixo
+app.config["SECRET_KEY"] = os.environ.get(
+    "SECRET_KEY",
+    "contrato-mais-secret-key-2024-super-seguro"
+)
+
+app.config["SESSION_COOKIE_NAME"] = "contrato_mais_session"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+# ✅ Render usa HTTPS, então cookie seguro deve estar True em produção
+# Se for rodar local em HTTP, pode deixar False localmente.
+IS_PROD = os.environ.get("RENDER", "") == "true" or os.environ.get("FLASK_ENV") == "production"
+app.config["SESSION_COOKIE_SECURE"] = True if IS_PROD else False
+
+# ✅ NÃO expirar em 5 minutos: agora 7 dias
+app.config["SESSION_PERMANENT"] = True
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
+
+# ✅ RENOVA a sessão a cada request enquanto o usuário usa o sistema
+app.config["SESSION_REFRESH_EACH_REQUEST"] = True
+
+# ✅ Base URL para links (Render)
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:5000").rstrip("/")
+
+# =========================
+# ✅ CORS (inclui Render)
+# =========================
 CORS(
     app,
     supports_credentials=True,
     origins=[
         "http://localhost:5000",
         "http://127.0.0.1:5000",
+        "https://contrato-p3r8.onrender.com",
     ],
 )
-
-app.config["SECRET_KEY"] = "contrato-mais-secret-key-2024-super-seguro"
-app.config["SESSION_COOKIE_NAME"] = "contrato_mais_session"
-app.config["SESSION_COOKIE_SECURE"] = False
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=5)
-app.config["SESSION_REFRESH_EACH_REQUEST"] = False
 
 EMAIL_CONFIG = {
     "smtp_server": "smtp.gmail.com",
@@ -49,7 +75,6 @@ EMAIL_CONFIG = {
 }
 
 DATABASE = os.path.join(DATA_DIR, "contratos.db")
-
 RESET_CODE = "19192425"
 
 
@@ -137,14 +162,12 @@ def criar_tabelas():
 
 
 def resetar_banco_completo():
-    # Reset literal: apaga o arquivo do SQLite e recria tudo do zero
     try:
         if os.path.exists(DATABASE):
             os.remove(DATABASE)
     except Exception as e:
         logger.error(f"Falha ao remover banco: {str(e)}")
         raise
-
     criar_tabelas()
 
 
@@ -231,6 +254,8 @@ def criar_template_email(assunto, titulo, mensagem, tipo_notificacao=None, contr
         detalhes_contrato = ""
         cor_primaria = "#2563eb"
 
+    dashboard_link = f"{BASE_URL}/dashboard.html"
+
     html = f"""
     <!DOCTYPE html>
     <html lang="pt-BR">
@@ -253,7 +278,7 @@ def criar_template_email(assunto, titulo, mensagem, tipo_notificacao=None, contr
                 <div style="color:#0f172a;line-height:1.6;">{mensagem}</div>
                 {detalhes_contrato}
                 <div style="text-align:center;margin-top:18px;">
-                    <a href="http://localhost:5000/dashboard.html" style="background:{cor_primaria};color:white;padding:12px 22px;border-radius:999px;text-decoration:none;display:inline-block;font-weight:800;">
+                    <a href="{dashboard_link}" style="background:{cor_primaria};color:white;padding:12px 22px;border-radius:999px;text-decoration:none;display:inline-block;font-weight:800;">
                         Acessar Dashboard
                     </a>
                 </div>
@@ -307,7 +332,6 @@ def login_required(f):
         if "usuario_id" not in session:
             return jsonify({"authenticated": False, "message": "Não autenticado"}), 401
         return f(*args, **kwargs)
-
     return decorated_function
 
 
@@ -392,7 +416,6 @@ def admin_login():
 def logout():
     session.clear()
     resp = jsonify({"success": True, "message": "Logout realizado com sucesso"})
-    # garante remoção do cookie de sessão (melhora consistência em mobile)
     resp.delete_cookie(app.config["SESSION_COOKIE_NAME"])
     return resp
 
@@ -444,16 +467,10 @@ def get_usuario():
         return jsonify({"success": False, "message": "Erro ao obter usuário"}), 500
 
 
-# ========== API - RESET DO SISTEMA (TOTAL) ==========
+# ========== API - RESET TOTAL ==========
 @app.route("/api/system/reset", methods=["POST"])
 @login_required
 def system_reset():
-    """
-    Reset total do sistema:
-    - exige code = 19192425
-    - apaga o banco inteiro (arquivo sqlite) e recria tabelas (inclui admin)
-    - encerra a sessão atual
-    """
     try:
         data = request.json or {}
         code = (data.get("code") or "").strip()
@@ -461,10 +478,7 @@ def system_reset():
         if code != RESET_CODE:
             return jsonify({"success": False, "message": "Código inválido"}), 403
 
-        # encerra sessão antes
         session.clear()
-
-        # reset literal do banco
         resetar_banco_completo()
 
         return jsonify({"success": True, "message": "Sistema resetado com sucesso"})
@@ -797,6 +811,7 @@ def enviar_notificacao(contrato_id):
         )
 
         data_fim_formatada = formatar_data_brasil(contrato["data_fim"])
+        dashboard_link = f"{BASE_URL}/dashboard.html"
         texto_simples = f"""CONTRATO+ - {assunto}
 
 {titulo}
@@ -807,7 +822,7 @@ Contrato: {contrato['nome']}
 Data de Término: {data_fim_formatada}
 Status: {contrato['status']}
 
-Acesse: http://localhost:5000/dashboard.html
+Acesse: {dashboard_link}
 """
 
         enviado = enviar_email(emails_list, assunto, html_content, texto_simples)
@@ -957,5 +972,5 @@ if __name__ == "__main__":
     except Exception as e:
         logger.exception("Falha ao inicializar banco: %s", e)
 
-    print("Servidor iniciado em: http://localhost:5000")
+    print(f"Servidor iniciado em: {BASE_URL}")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True, threaded=True)

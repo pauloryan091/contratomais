@@ -10,51 +10,53 @@ from functools import wraps
 import logging
 import hashlib
 
+# =========================
+# PATHS
+# =========================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(BASE_DIR, "public")
-DATA_DIR = os.path.join(BASE_DIR, "data")
+FALLBACK_DATA_DIR = os.path.join(BASE_DIR, "data")
 
 os.makedirs(PUBLIC_DIR, exist_ok=True)
-os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(FALLBACK_DATA_DIR, exist_ok=True)
 
+# =========================
+# LOGGING
+# =========================
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# =========================
+# FLASK
+# =========================
 app = Flask(__name__, static_folder=None)
 
 # =========================
-# ✅ CONFIG PRODUÇÃO
+# CONFIG PRODUCAO
 # =========================
-
-# ✅ Use uma SECRET_KEY fixa via variável de ambiente no Render
-# Render > Environment Variables:
-# SECRET_KEY=um_valor_grande_e_fixo
-app.config["SECRET_KEY"] = os.environ.get(
-    "SECRET_KEY",
-    "contrato-mais-secret-key-2024-super-seguro"
-)
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "contrato-mais-secret-key-2024-super-seguro")
 
 app.config["SESSION_COOKIE_NAME"] = "contrato_mais_session"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-# ✅ Render usa HTTPS, então cookie seguro deve estar True em produção
-# Se for rodar local em HTTP, pode deixar False localmente.
 IS_PROD = os.environ.get("RENDER", "") == "true" or os.environ.get("FLASK_ENV") == "production"
 app.config["SESSION_COOKIE_SECURE"] = True if IS_PROD else False
 
-# ✅ NÃO expirar em 5 minutos: agora 7 dias
 app.config["SESSION_PERMANENT"] = True
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
-
-# ✅ RENOVA a sessão a cada request enquanto o usuário usa o sistema
 app.config["SESSION_REFRESH_EACH_REQUEST"] = True
 
-# ✅ Base URL para links (Render)
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:5000").rstrip("/")
 
 # =========================
-# ✅ CORS (inclui Render)
+# ADMIN (senha fixa PRIVADA via ENV)
+# =========================
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@contratomais.com")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")  # Render: ADMIN_PASSWORD=Junior02199!
+
+# =========================
+# CORS
 # =========================
 CORS(
     app,
@@ -63,27 +65,57 @@ CORS(
         "http://localhost:5000",
         "http://127.0.0.1:5000",
         "https://contrato-p3r8.onrender.com",
+        "https://contrato-fixedbanc.onrender.com",
     ],
 )
 
+# =========================
+# EMAIL VIA ENV
+# =========================
 EMAIL_CONFIG = {
-    "smtp_server": "smtp.gmail.com",
-    "smtp_port": 587,
-    "sender_email": "contratomais.suporte1@gmail.com",
-    "sender_password": "hsri smmy tyea sgac",
-    "use_tls": True,
+    "smtp_server": os.environ.get("SMTP_SERVER", "smtp.gmail.com"),
+    "smtp_port": int(os.environ.get("SMTP_PORT", "587")),
+    "sender_email": os.environ.get("SMTP_SENDER_EMAIL", ""),
+    "sender_password": os.environ.get("SMTP_SENDER_PASSWORD", ""),
+    "use_tls": True if os.environ.get("SMTP_USE_TLS", "true").lower() == "true" else False,
 }
 
-DATABASE = os.path.join(DATA_DIR, "contratos.db")
-RESET_CODE = "19192425"
+# =========================
+# SQLITE PERSISTENTE (RENDER DISK)
+# =========================
+RESET_CODE = os.environ.get("RESET_CODE", "19192425")
+DISK_PATH = os.environ.get("DISK_PATH", "/var/data")
 
 
-def get_db_connection():
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
-    return conn
+def ensure_writable_dir(path: str) -> str:
+    """
+    Garante que o diretório existe e é gravável.
+    Se não for, retorna string vazia.
+    """
+    try:
+        os.makedirs(path, exist_ok=True)
+        testfile = os.path.join(path, ".write_test")
+        with open(testfile, "w") as f:
+            f.write("ok")
+        os.remove(testfile)
+        logger.info("Diretorio gravavel: %s", path)
+        return path
+    except Exception as e:
+        logger.warning("Diretorio NAO gravavel: %s (%s)", path, e)
+        return ""
 
 
+_w = ensure_writable_dir(DISK_PATH)
+if not _w:
+    DISK_PATH = FALLBACK_DATA_DIR
+    ensure_writable_dir(DISK_PATH)
+
+DATABASE = os.path.join(DISK_PATH, "contratos.db")
+logger.info("DB path final: %s", DATABASE)
+
+# =========================
+# HELPERS DB
+# =========================
 def hash_senha(senha: str) -> str:
     return hashlib.sha256(senha.encode()).hexdigest()
 
@@ -92,8 +124,34 @@ def verificar_senha(senha: str, senha_hash: str) -> bool:
     return hash_senha(senha) == senha_hash
 
 
+def schema_ok(conn) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='usuario'"
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
 def criar_tabelas():
-    conn = get_db_connection()
+    """
+    Cria o schema completo + garante admin.
+    Também força a criacao fisica do arquivo .db.
+    """
+    os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
+    if not os.path.exists(DATABASE):
+        open(DATABASE, "a").close()
+        logger.info("Arquivo DB criado (touch) em criar_tabelas: %s", DATABASE)
+
+    conn = sqlite3.connect(DATABASE, timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+
+    # pragmas úteis
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+
     cursor = conn.cursor()
 
     cursor.execute(
@@ -147,26 +205,95 @@ def criar_tabelas():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_contrato_data_fim ON contrato(data_fim)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_usuario_email ON usuario(email)")
 
-    # Garante admin
-    cursor.execute("SELECT COUNT(*) as total FROM usuario WHERE email = ?", ("admin@contratomais.com",))
-    total = cursor.fetchone()[0]
-    if total == 0:
-        senha_hash = hash_senha("admin123")
+    # garante admin
+    if not ADMIN_PASSWORD:
+        logger.warning("ADMIN_PASSWORD vazio. Defina no Render (Environment Variables).")
+        conn.commit()
+        conn.close()
+        return
+
+    cursor.execute("SELECT id FROM usuario WHERE email = ?", (ADMIN_EMAIL,))
+    admin = cursor.fetchone()
+
+    senha_hash_admin = hash_senha(ADMIN_PASSWORD)
+
+    if not admin:
         cursor.execute(
             "INSERT INTO usuario (nome_completo, email, senha_hash) VALUES (?, ?, ?)",
-            ("Administrador", "admin@contratomais.com", senha_hash),
+            ("Administrador", ADMIN_EMAIL, senha_hash_admin),
         )
+        logger.info("Admin criado: %s", ADMIN_EMAIL)
+    else:
+        cursor.execute(
+            "UPDATE usuario SET senha_hash = ? WHERE email = ?",
+            (senha_hash_admin, ADMIN_EMAIL),
+        )
+        logger.info("Senha do admin sincronizada via ENV: %s", ADMIN_EMAIL)
 
     conn.commit()
     conn.close()
+
+
+def garantir_schema():
+    """
+    Garante que o arquivo do DB exista e que o schema exista.
+    Força a criação física do contratos.db mesmo se estiver vazio.
+    """
+    conn = None
+    try:
+        os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
+
+        # touch do arquivo
+        if not os.path.exists(DATABASE):
+            open(DATABASE, "a").close()
+            logger.info("Arquivo DB criado (touch): %s", DATABASE)
+
+        conn = sqlite3.connect(DATABASE, timeout=30, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+
+        # força commit para materializar arquivo
+        conn.execute("CREATE TABLE IF NOT EXISTS __bootstrap (id INTEGER PRIMARY KEY);")
+        conn.commit()
+
+        if not schema_ok(conn):
+            logger.warning("Schema ausente no DB (%s). Criando tabelas...", DATABASE)
+            conn.close()
+            criar_tabelas()
+            return True
+
+        return True
+    except Exception as e:
+        logger.exception("Falha ao garantir schema: %s", e)
+        return False
+    finally:
+        try:
+            if conn:
+                conn.close()
+        except Exception:
+            pass
+
+
+def get_db_connection():
+    garantir_schema()
+    conn = sqlite3.connect(DATABASE, timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    return conn
 
 
 def resetar_banco_completo():
     try:
         if os.path.exists(DATABASE):
             os.remove(DATABASE)
+            logger.warning("DB removido: %s", DATABASE)
     except Exception as e:
-        logger.error(f"Falha ao remover banco: {str(e)}")
+        logger.error("Falha ao remover banco: %s", str(e))
         raise
     criar_tabelas()
 
@@ -226,15 +353,15 @@ def criar_template_email(assunto, titulo, mensagem, tipo_notificacao=None, contr
                     <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;">{contrato["nome"]}</td>
                 </tr>
                 <tr>
-                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;"><strong>Descrição:</strong></td>
-                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;">{contrato["descricao"] or "Não informada"}</td>
+                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;"><strong>Descricao:</strong></td>
+                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;">{contrato["descricao"] or "Nao informada"}</td>
                 </tr>
                 <tr>
-                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;"><strong>Data Início:</strong></td>
+                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;"><strong>Data Inicio:</strong></td>
                     <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;">{data_inicio}</td>
                 </tr>
                 <tr>
-                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;"><strong>Data Término:</strong></td>
+                    <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;"><strong>Data Termino:</strong></td>
                     <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;">{data_fim}</td>
                 </tr>
                 <tr>
@@ -284,7 +411,7 @@ def criar_template_email(assunto, titulo, mensagem, tipo_notificacao=None, contr
                 </div>
             </div>
             <div style="padding:16px 22px;border-top:1px solid #e2e8f0;color:#64748b;font-size:12px;text-align:center;">
-                © 2026 CONTRATO+ · Mensagem automática.
+                © 2026 CONTRATO+ · Mensagem automatica.
             </div>
         </div>
     </body>
@@ -294,6 +421,10 @@ def criar_template_email(assunto, titulo, mensagem, tipo_notificacao=None, contr
 
 
 def enviar_email(destinatarios, assunto, corpo_html, corpo_texto=None):
+    if not EMAIL_CONFIG["sender_email"] or not EMAIL_CONFIG["sender_password"]:
+        logger.warning("SMTP nao configurado (SMTP_SENDER_EMAIL/SMTP_SENDER_PASSWORD vazios). Email nao sera enviado.")
+        return False
+
     try:
         msg = MIMEMultipart("alternative")
         msg["Subject"] = assunto
@@ -319,10 +450,10 @@ def enviar_email(destinatarios, assunto, corpo_html, corpo_texto=None):
         server.send_message(msg)
         server.quit()
 
-        logger.info(f"Email enviado para {to_list}")
+        logger.info("Email enviado para %s", to_list)
         return True
     except Exception as e:
-        logger.error(f"Erro ao enviar email: {str(e)}")
+        logger.error("Erro ao enviar email: %s", str(e))
         return False
 
 
@@ -330,12 +461,24 @@ def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if "usuario_id" not in session:
-            return jsonify({"authenticated": False, "message": "Não autenticado"}), 401
+            return jsonify({"authenticated": False, "message": "Nao autenticado"}), 401
         return f(*args, **kwargs)
     return decorated_function
 
 
-# ========== ROTAS HTML ==========
+# =========================
+# BOOTSTRAP (roda no import do gunicorn)
+# =========================
+try:
+    garantir_schema()
+    logger.info("Banco verificado/inicializado com sucesso (bootstrap).")
+except Exception as e:
+    logger.exception("Falha ao inicializar banco (bootstrap): %s", e)
+
+
+# =========================
+# ROTAS HTML
+# =========================
 @app.route("/")
 def index():
     return send_from_directory(PUBLIC_DIR, "index.html")
@@ -365,48 +508,64 @@ def configuracoes():
 def serve_file(filename):
     file_path = os.path.join(PUBLIC_DIR, filename)
     if not os.path.exists(file_path):
-        return "Arquivo não encontrado", 404
+        return "Arquivo nao encontrado", 404
     return send_from_directory(PUBLIC_DIR, filename)
 
 
-# ========== API - AUTH ==========
+# =========================
+# API - DEBUG DB (ajuda a conferir o path real)
+# =========================
+@app.route("/api/system/db-info", methods=["GET"])
+def db_info():
+    return jsonify({
+        "database": DATABASE,
+        "disk_path": DISK_PATH,
+        "exists": os.path.exists(DATABASE),
+        "size_bytes": os.path.getsize(DATABASE) if os.path.exists(DATABASE) else 0,
+        "cwd": os.getcwd(),
+    })
+
+
+# =========================
+# API - AUTH
+# =========================
 @app.route("/api/auth/admin-login", methods=["POST"])
 def admin_login():
     try:
+        garantir_schema()
+
         data = request.json or {}
         senha = (data.get("senha") or "").strip()
         if not senha:
-            return jsonify({"success": False, "message": "Senha obrigatória"}), 400
+            return jsonify({"success": False, "message": "Senha obrigatoria"}), 400
 
         conn = get_db_connection()
         admin = conn.execute(
             "SELECT id, nome_completo, email, senha_hash FROM usuario WHERE email = ?",
-            ("admin@contratomais.com",),
+            (ADMIN_EMAIL,),
         ).fetchone()
         conn.close()
 
         if not admin:
-            return jsonify({"success": False, "message": "Usuário admin não encontrado"}), 500
+            return jsonify({"success": False, "message": "Usuario admin nao encontrado"}), 500
 
         if not verificar_senha(senha, admin["senha_hash"]):
-            return jsonify({"success": False, "message": "Senha inválida"}), 401
+            return jsonify({"success": False, "message": "Senha invalida"}), 401
 
         session.permanent = True
         session["usuario_id"] = admin["id"]
         session["usuario_nome"] = admin["nome_completo"]
         session["usuario_email"] = admin["email"]
 
-        return jsonify(
-            {
-                "success": True,
-                "message": "Login realizado",
-                "user": {
-                    "id": admin["id"],
-                    "nome_completo": admin["nome_completo"],
-                    "email": admin["email"],
-                },
-            }
-        )
+        return jsonify({
+            "success": True,
+            "message": "Login realizado",
+            "user": {
+                "id": admin["id"],
+                "nome_completo": admin["nome_completo"],
+                "email": admin["email"],
+            },
+        })
     except Exception as e:
         logger.exception("Erro no admin-login")
         return jsonify({"success": False, "message": f"Erro no login: {str(e)}"}), 500
@@ -423,20 +582,20 @@ def logout():
 @app.route("/api/auth/check", methods=["GET"])
 def check_auth():
     if "usuario_id" in session:
-        return jsonify(
-            {
-                "authenticated": True,
-                "user": {
-                    "id": session["usuario_id"],
-                    "nome_completo": session.get("usuario_nome"),
-                    "email": session.get("usuario_email"),
-                },
-            }
-        )
+        return jsonify({
+            "authenticated": True,
+            "user": {
+                "id": session["usuario_id"],
+                "nome_completo": session.get("usuario_nome"),
+                "email": session.get("usuario_email"),
+            },
+        })
     return jsonify({"authenticated": False})
 
 
-# ========== API - USUÁRIO ==========
+# =========================
+# API - USUARIO
+# =========================
 @app.route("/api/usuario", methods=["GET"])
 @login_required
 def get_usuario():
@@ -449,25 +608,25 @@ def get_usuario():
         conn.close()
 
         if not usuario:
-            return jsonify({"success": False, "message": "Usuário não encontrado"}), 404
+            return jsonify({"success": False, "message": "Usuario nao encontrado"}), 404
 
-        return jsonify(
-            {
-                "success": True,
-                "usuario": {
-                    "id": usuario["id"],
-                    "nome_completo": usuario["nome_completo"],
-                    "email": usuario["email"],
-                    "criado_em": usuario["criado_em"],
-                },
-            }
-        )
+        return jsonify({
+            "success": True,
+            "usuario": {
+                "id": usuario["id"],
+                "nome_completo": usuario["nome_completo"],
+                "email": usuario["email"],
+                "criado_em": usuario["criado_em"],
+            },
+        })
     except Exception as e:
-        logger.error(f"Erro ao obter usuário: {str(e)}")
-        return jsonify({"success": False, "message": "Erro ao obter usuário"}), 500
+        logger.error("Erro ao obter usuario: %s", str(e))
+        return jsonify({"success": False, "message": "Erro ao obter usuario"}), 500
 
 
-# ========== API - RESET TOTAL ==========
+# =========================
+# API - RESET TOTAL
+# =========================
 @app.route("/api/system/reset", methods=["POST"])
 @login_required
 def system_reset():
@@ -476,18 +635,19 @@ def system_reset():
         code = (data.get("code") or "").strip()
 
         if code != RESET_CODE:
-            return jsonify({"success": False, "message": "Código inválido"}), 403
+            return jsonify({"success": False, "message": "Codigo invalido"}), 403
 
         session.clear()
         resetar_banco_completo()
-
         return jsonify({"success": True, "message": "Sistema resetado com sucesso"})
     except Exception as e:
-        logger.error(f"Erro ao resetar sistema: {str(e)}")
+        logger.error("Erro ao resetar sistema: %s", str(e))
         return jsonify({"success": False, "message": "Erro ao resetar sistema"}), 500
 
 
-# ========== API - CONTRATOS ==========
+# =========================
+# API - CONTRATOS
+# =========================
 @app.route("/api/contratos", methods=["GET"])
 @login_required
 def listar_contratos():
@@ -508,23 +668,21 @@ def listar_contratos():
 
         contratos_json = []
         for contrato in contratos:
-            contratos_json.append(
-                {
-                    "id": contrato["id"],
-                    "nome": contrato["nome"],
-                    "descricao": contrato["descricao"],
-                    "data_inicio": contrato["data_inicio"],
-                    "data_fim": contrato["data_fim"],
-                    "status": contrato["status"],
-                    "criado_em": contrato["criado_em"],
-                    "atualizado_em": contrato["atualizado_em"],
-                    "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
-                }
-            )
+            contratos_json.append({
+                "id": contrato["id"],
+                "nome": contrato["nome"],
+                "descricao": contrato["descricao"],
+                "data_inicio": contrato["data_inicio"],
+                "data_fim": contrato["data_fim"],
+                "status": contrato["status"],
+                "criado_em": contrato["criado_em"],
+                "atualizado_em": contrato["atualizado_em"],
+                "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
+            })
 
         return jsonify({"success": True, "contratos": contratos_json})
     except Exception as e:
-        logger.error(f"Erro ao listar contratos: {str(e)}")
+        logger.error("Erro ao listar contratos: %s", str(e))
         return jsonify({"success": False, "message": "Erro ao listar contratos"}), 500
 
 
@@ -542,26 +700,24 @@ def obter_contrato(id):
         conn.close()
 
         if not contrato:
-            return jsonify({"success": False, "message": "Contrato não encontrado"}), 404
+            return jsonify({"success": False, "message": "Contrato nao encontrado"}), 404
 
-        return jsonify(
-            {
-                "success": True,
-                "contrato": {
-                    "id": contrato["id"],
-                    "nome": contrato["nome"],
-                    "descricao": contrato["descricao"],
-                    "data_inicio": contrato["data_inicio"],
-                    "data_fim": contrato["data_fim"],
-                    "status": contrato["status"],
-                    "criado_em": contrato["criado_em"],
-                    "atualizado_em": contrato["atualizado_em"],
-                    "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
-                },
-            }
-        )
+        return jsonify({
+            "success": True,
+            "contrato": {
+                "id": contrato["id"],
+                "nome": contrato["nome"],
+                "descricao": contrato["descricao"],
+                "data_inicio": contrato["data_inicio"],
+                "data_fim": contrato["data_fim"],
+                "status": contrato["status"],
+                "criado_em": contrato["criado_em"],
+                "atualizado_em": contrato["atualizado_em"],
+                "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
+            },
+        })
     except Exception as e:
-        logger.error(f"Erro ao obter contrato: {str(e)}")
+        logger.error("Erro ao obter contrato: %s", str(e))
         return jsonify({"success": False, "message": "Erro ao obter contrato"}), 500
 
 
@@ -574,7 +730,7 @@ def criar_contrato():
 
         for field in ["nome", "data_inicio", "data_fim"]:
             if not data.get(field):
-                return jsonify({"success": False, "message": f"Campo {field} é obrigatório"}), 400
+                return jsonify({"success": False, "message": f"Campo {field} e obrigatorio"}), 400
 
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -600,23 +756,21 @@ def criar_contrato():
         contrato = conn.execute("SELECT * FROM contrato WHERE id = ?", (contrato_id,)).fetchone()
         conn.close()
 
-        return jsonify(
-            {
-                "success": True,
-                "message": "Contrato criado com sucesso",
-                "contrato": {
-                    "id": contrato["id"],
-                    "nome": contrato["nome"],
-                    "descricao": contrato["descricao"],
-                    "data_inicio": contrato["data_inicio"],
-                    "data_fim": contrato["data_fim"],
-                    "status": contrato["status"],
-                    "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
-                },
-            }
-        )
+        return jsonify({
+            "success": True,
+            "message": "Contrato criado com sucesso",
+            "contrato": {
+                "id": contrato["id"],
+                "nome": contrato["nome"],
+                "descricao": contrato["descricao"],
+                "data_inicio": contrato["data_inicio"],
+                "data_fim": contrato["data_fim"],
+                "status": contrato["status"],
+                "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
+            },
+        })
     except Exception as e:
-        logger.error(f"Erro ao criar contrato: {str(e)}")
+        logger.error("Erro ao criar contrato: %s", str(e))
         return jsonify({"success": False, "message": "Erro ao criar contrato"}), 500
 
 
@@ -635,7 +789,7 @@ def atualizar_contrato(id):
 
         if not contrato:
             conn.close()
-            return jsonify({"success": False, "message": "Contrato não encontrado"}), 404
+            return jsonify({"success": False, "message": "Contrato nao encontrado"}), 404
 
         updates = []
         params = []
@@ -655,23 +809,21 @@ def atualizar_contrato(id):
         contrato = conn.execute("SELECT * FROM contrato WHERE id = ?", (id,)).fetchone()
         conn.close()
 
-        return jsonify(
-            {
-                "success": True,
-                "message": "Contrato atualizado com sucesso",
-                "contrato": {
-                    "id": contrato["id"],
-                    "nome": contrato["nome"],
-                    "descricao": contrato["descricao"],
-                    "data_inicio": contrato["data_inicio"],
-                    "data_fim": contrato["data_fim"],
-                    "status": contrato["status"],
-                    "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
-                },
-            }
-        )
+        return jsonify({
+            "success": True,
+            "message": "Contrato atualizado com sucesso",
+            "contrato": {
+                "id": contrato["id"],
+                "nome": contrato["nome"],
+                "descricao": contrato["descricao"],
+                "data_inicio": contrato["data_inicio"],
+                "data_fim": contrato["data_fim"],
+                "status": contrato["status"],
+                "dias_restantes": calcular_dias_restantes(contrato["data_fim"]),
+            },
+        })
     except Exception as e:
-        logger.error(f"Erro ao atualizar contrato: {str(e)}")
+        logger.error("Erro ao atualizar contrato: %s", str(e))
         return jsonify({"success": False, "message": "Erro ao atualizar contrato"}), 500
 
 
@@ -689,20 +841,22 @@ def excluir_contrato(id):
 
         if not contrato:
             conn.close()
-            return jsonify({"success": False, "message": "Contrato não encontrado"}), 404
+            return jsonify({"success": False, "message": "Contrato nao encontrado"}), 404
 
         conn.execute("DELETE FROM notificacao WHERE contrato_id = ?", (id,))
         conn.execute("DELETE FROM contrato WHERE id = ? AND usuario_id = ?", (id, usuario_id))
         conn.commit()
         conn.close()
 
-        return jsonify({"success": True, "message": "Contrato excluído com sucesso"})
+        return jsonify({"success": True, "message": "Contrato excluido com sucesso"})
     except Exception as e:
-        logger.error(f"Erro ao excluir contrato: {str(e)}")
+        logger.error("Erro ao excluir contrato: %s", str(e))
         return jsonify({"success": False, "message": "Erro ao excluir contrato"}), 500
 
 
-# ========== API - NOTIFICAÇÕES ==========
+# =========================
+# API - NOTIFICACOES
+# =========================
 @app.route("/api/notificacoes", methods=["GET"])
 @login_required
 def listar_notificacoes():
@@ -725,25 +879,23 @@ def listar_notificacoes():
 
         notificacoes_json = []
         for notif in notificacoes:
-            notificacoes_json.append(
-                {
-                    "id": notif["id"],
-                    "contrato_id": notif["contrato_id"],
-                    "contrato_nome": notif["contrato_nome"],
-                    "tipo": notif["tipo"],
-                    "assunto": notif["assunto"],
-                    "mensagem": notif["mensagem"],
-                    "email_destino": notif["email_destino"],
-                    "status": notif["status"],
-                    "data_envio": notif["data_envio"],
-                    "criado_em": notif["criado_em"],
-                }
-            )
+            notificacoes_json.append({
+                "id": notif["id"],
+                "contrato_id": notif["contrato_id"],
+                "contrato_nome": notif["contrato_nome"],
+                "tipo": notif["tipo"],
+                "assunto": notif["assunto"],
+                "mensagem": notif["mensagem"],
+                "email_destino": notif["email_destino"],
+                "status": notif["status"],
+                "data_envio": notif["data_envio"],
+                "criado_em": notif["criado_em"],
+            })
 
         return jsonify({"success": True, "notificacoes": notificacoes_json})
     except Exception as e:
-        logger.error(f"Erro ao listar notificações: {str(e)}")
-        return jsonify({"success": False, "message": "Erro ao listar notificações"}), 500
+        logger.error("Erro ao listar notificacoes: %s", str(e))
+        return jsonify({"success": False, "message": "Erro ao listar notificacoes"}), 500
 
 
 @app.route("/api/contratos/<int:contrato_id>/notificar", methods=["POST"])
@@ -761,46 +913,46 @@ def enviar_notificacao(contrato_id):
 
         if not contrato:
             conn.close()
-            return jsonify({"success": False, "message": "Contrato não encontrado"}), 404
+            return jsonify({"success": False, "message": "Contrato nao encontrado"}), 404
 
         emails = data.get("emails")
         tipo = data.get("tipo")
-        assunto = data.get("assunto", "Notificação de Contrato - CONTRATO+")
+        assunto = data.get("assunto", "Notificacao de Contrato - CONTRATO+")
         mensagem_customizada = data.get("mensagem_customizada")
 
         if not emails or not tipo:
             conn.close()
-            return jsonify({"success": False, "message": "Emails e tipo são obrigatórios"}), 400
+            return jsonify({"success": False, "message": "Emails e tipo sao obrigatorios"}), 400
 
         if isinstance(emails, str):
             emails_list = [email.strip() for email in emails.split(",") if email.strip()]
         elif isinstance(emails, list):
-            emails_list = [e.strip() for e in emails if str(e).strip()]
+            emails_list = [str(e).strip() for e in emails if str(e).strip()]
         else:
             conn.close()
-            return jsonify({"success": False, "message": "Formato de emails inválido"}), 400
+            return jsonify({"success": False, "message": "Formato de emails invalido"}), 400
 
         for email in emails_list:
             if "@" not in email or "." not in email:
                 conn.close()
-                return jsonify({"success": False, "message": f"Email inválido: {email}"}), 400
+                return jsonify({"success": False, "message": f"Email invalido: {email}"}), 400
 
         if tipo == "lembrete_diario":
             tipo_design = "urgente"
-            titulo = "Contrato vence amanhã"
-            mensagem = mensagem_customizada or f"O contrato <strong>{contrato['nome']}</strong> está prestes a vencer."
+            titulo = "Contrato vence amanha"
+            mensagem = mensagem_customizada or f"O contrato <strong>{contrato['nome']}</strong> esta prestes a vencer."
         elif tipo == "lembrete_semanal":
             tipo_design = "aviso"
-            titulo = "Contrato próximo do vencimento"
-            mensagem = mensagem_customizada or f"O contrato <strong>{contrato['nome']}</strong> vencerá em 7 dias."
+            titulo = "Contrato proximo do vencimento"
+            mensagem = mensagem_customizada or f"O contrato <strong>{contrato['nome']}</strong> vencera em 7 dias."
         elif tipo == "lembrete_mensal":
             tipo_design = "info"
             titulo = "Lembrete de contrato"
-            mensagem = mensagem_customizada or f"O contrato <strong>{contrato['nome']}</strong> vencerá em 30 dias."
+            mensagem = mensagem_customizada or f"O contrato <strong>{contrato['nome']}</strong> vencera em 30 dias."
         else:
             tipo_design = "info"
             titulo = assunto
-            mensagem = mensagem_customizada or f"Notificação referente ao contrato <strong>{contrato['nome']}</strong>."
+            mensagem = mensagem_customizada or f"Notificacao referente ao contrato <strong>{contrato['nome']}</strong>."
 
         html_content = criar_template_email(
             assunto=assunto,
@@ -819,7 +971,7 @@ def enviar_notificacao(contrato_id):
 {mensagem}
 
 Contrato: {contrato['nome']}
-Data de Término: {data_fim_formatada}
+Data de Termino: {data_fim_formatada}
 Status: {contrato['status']}
 
 Acesse: {dashboard_link}
@@ -847,22 +999,22 @@ Acesse: {dashboard_link}
         conn.close()
 
         if enviado:
-            return jsonify(
-                {
-                    "success": True,
-                    "message": f"Notificação enviada para {len(emails_list)} email(s)",
-                    "enviados": len(emails_list),
-                }
-            )
+            return jsonify({
+                "success": True,
+                "message": f"Notificacao enviada para {len(emails_list)} email(s)",
+                "enviados": len(emails_list),
+            })
 
-        return jsonify({"success": False, "message": "Erro ao enviar notificação"}), 500
+        return jsonify({"success": False, "message": "Erro ao enviar notificacao"}), 500
 
     except Exception as e:
-        logger.error(f"Erro ao enviar notificação: {str(e)}")
-        return jsonify({"success": False, "message": f"Erro ao enviar notificação: {str(e)}"}), 500
+        logger.error("Erro ao enviar notificacao: %s", str(e))
+        return jsonify({"success": False, "message": f"Erro ao enviar notificacao: {str(e)}"}), 500
 
 
-# ========== API - DASHBOARD ==========
+# =========================
+# API - DASHBOARD
+# =========================
 @app.route("/api/dashboard/stats", methods=["GET"])
 @login_required
 def get_dashboard_stats():
@@ -921,56 +1073,51 @@ def get_dashboard_stats():
 
         recentes_json = []
         for c in contratos_recentes:
-            recentes_json.append(
-                {
-                    "id": c["id"],
-                    "nome": c["nome"],
-                    "data_inicio": c["data_inicio"],
-                    "data_fim": c["data_fim"],
-                    "status": c["status"],
-                    "dias_restantes": calcular_dias_restantes(c["data_fim"]),
-                    "atualizado_em": c["atualizado_em"],
-                }
-            )
+            recentes_json.append({
+                "id": c["id"],
+                "nome": c["nome"],
+                "data_inicio": c["data_inicio"],
+                "data_fim": c["data_fim"],
+                "status": c["status"],
+                "dias_restantes": calcular_dias_restantes(c["data_fim"]),
+                "atualizado_em": c["atualizado_em"],
+            })
 
-        return jsonify(
-            {
-                "success": True,
-                "stats": {
-                    "total_contratos": total_contratos,
-                    "contratos_ativos": contratos_ativos,
-                    "contratos_vencendo_7dias": contratos_proximos_7,
-                    "contratos_vencidos": contratos_vencidos,
-                    "contratos_recentes": recentes_json,
-                    "atualizado_em": datetime.now().isoformat(),
-                },
-            }
-        )
+        return jsonify({
+            "success": True,
+            "stats": {
+                "total_contratos": total_contratos,
+                "contratos_ativos": contratos_ativos,
+                "contratos_vencendo_7dias": contratos_proximos_7,
+                "contratos_vencidos": contratos_vencidos,
+                "contratos_recentes": recentes_json,
+                "atualizado_em": datetime.now().isoformat(),
+            },
+        })
     except Exception as e:
-        logger.error(f"Erro ao obter estatísticas: {str(e)}")
-        return jsonify({"success": False, "message": "Erro ao obter estatísticas"}), 500
+        logger.error("Erro ao obter estatisticas: %s", str(e))
+        return jsonify({"success": False, "message": "Erro ao obter estatisticas"}), 500
 
 
-# ========== API - TESTE ==========
+# =========================
+# API - TESTE
+# =========================
 @app.route("/api/teste/conexao", methods=["GET"])
 def teste_conexao():
-    return jsonify(
-        {
-            "success": True,
-            "message": "Conexão estabelecida",
-            "servidor": "CONTRATO+",
-            "versao": "1.0",
-            "timestamp": datetime.now().isoformat(),
-        }
-    )
+    return jsonify({
+        "success": True,
+        "message": "Conexao estabelecida",
+        "servidor": "CONTRATO+",
+        "versao": "1.0",
+        "timestamp": datetime.now().isoformat(),
+    })
 
 
 if __name__ == "__main__":
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        criar_tabelas()
+        garantir_schema()
     except Exception as e:
-        logger.exception("Falha ao inicializar banco: %s", e)
+        logger.exception("Falha ao inicializar banco (local): %s", e)
 
     print(f"Servidor iniciado em: {BASE_URL}")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True, threaded=True)
